@@ -79,6 +79,70 @@ def draw(data, forecast):
     return fig
 
 
+
+def historical_radius(history, horizon=HORIZON, windows=3, coverage=0.8):
+    """Estimate a typical absolute error from earlier forecasts, not future targets.
+
+    This is an empirical diagnostic, not a coverage guarantee for dependent data.
+    All folds use expanding training prefixes and disjoint validation windows.
+    """
+    if any(not isinstance(n, (int, np.integer)) or isinstance(n, bool) or n < 1
+           for n in (horizon, windows)):
+        raise ValueError("horizon and windows must be positive integers")
+    if not 0 < coverage < 1:
+        raise ValueError("coverage must be strictly between zero and one")
+    if len(history) < 14 + windows * horizon:
+        raise ValueError("not enough history for the requested calibration windows")
+    if (history.date.isna().any() or not history.date.diff().iloc[1:].eq(pd.Timedelta(days=1)).all()
+            or not np.isfinite(history.demand).all() or (history.demand < 0).any()):
+        raise ValueError("history must contain consecutive daily dates and finite nonnegative demand")
+
+    errors = []
+    for stop in range(len(history) - (windows - 1) * horizon, len(history) + 1, horizon):
+        start = stop - horizon
+        test = history.iloc[start:stop]
+        pred = fit_forecasts(history.iloc[:start], test.date)
+        errors.extend(np.abs(test.demand.to_numpy() - pred.ridge_calendar.to_numpy()))
+    return float(np.quantile(errors, coverage, method="higher"))
+
+
+def next_forecast(history, horizon=HORIZON, windows=3, coverage=0.8):
+    """Forecast the next consecutive days using demand available at this origin."""
+    radius = historical_radius(history, horizon, windows, coverage)
+    dates = pd.Series(pd.date_range(history.date.iloc[-1] + pd.Timedelta(days=1),
+                                   periods=horizon, freq="D"))
+    predictions = fit_forecasts(history, dates)
+    predictions["lower"] = (predictions.ridge_calendar - radius).clip(lower=0)
+    predictions["upper"] = predictions.ridge_calendar + radius
+    return predictions, radius
+
+
+def draw_band(observed, forecast):
+    """Plot observed demand, point forecast, and errors outside the historical band."""
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+    fig, ax = plt.subplots(figsize=(10.5, 4))
+    ax.plot(observed.date, observed.demand, color="#263240", lw=1.6, label="Факт")
+    ax.fill_between(forecast.date, forecast.lower, forecast.upper, color="#96d5cf",
+                    alpha=.55, label="Полоса по прошлым ошибкам")
+    ax.plot(forecast.date, forecast.ridge_calendar, color="#007b76", lw=2, label="Ridge")
+    ax.plot(forecast.date, forecast.seasonal_naive, color="#947052", ls="--",
+            label="Повтор последней недели")
+    if "actual" in forecast:
+        missed = ~forecast.actual.between(forecast.lower, forecast.upper)
+        ax.scatter(forecast.loc[missed, "date"], forecast.loc[missed, "actual"],
+                   s=43, facecolors="white", edgecolors="#a63f24", linewidths=1.8,
+                   label="Факт вне полосы", zorder=5)
+    ax.axvline(forecast.date.iloc[0], color="#5e6a76", linestyle=":", lw=1.2)
+    ax.set(title="Прогноз ежедневного спроса", ylabel="Единицы спроса в день")
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m"))
+    ax.grid(axis="y", alpha=.2)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.legend(ncols=2, frameon=False, loc="best", fontsize=9)
+    fig.tight_layout()
+    return fig
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=Path("artifacts"))
@@ -91,6 +155,10 @@ def main():
     forecast.to_csv(args.out / "holdout_predictions.csv", index=False)
     metrics.to_csv(args.out / "metrics.csv")
     earlier.to_csv(args.out / "backtest.csv", index=False)
+    holdout_band, _ = next_forecast(data.iloc[:-HORIZON])
+    holdout_band.assign(actual=forecast.actual.to_numpy()).to_csv(args.out / "holdout_band.csv", index=False)
+    future, _ = next_forecast(data)
+    future.to_csv(args.out / "future_predictions.csv", index=False)
     print(f"holdout: {forecast.date.iloc[0].date()} to {forecast.date.iloc[-1].date()}")
     print(metrics.round(4).to_string())
     print("\nEarlier windows (mean error):")
